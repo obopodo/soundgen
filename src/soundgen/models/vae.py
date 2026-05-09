@@ -110,7 +110,10 @@ class Encoder(nn.Module):
 
 
 class Decoder(nn.Module):
+    """Decoder implementation as upsampling + conv layers.
 
+    This works better than transposed convolutions as they lead to checkerboard artifacts.
+    """
     def __init__(
         self,
         latent_space_dim: int,
@@ -140,93 +143,6 @@ class Decoder(nn.Module):
         self.reshape_layer = nn.Unflatten(1, shape_before_bottleneck)
         self.conv_transpose_layers = self._init_conv_transpose_layers()
         self.sigmoid = nn.Sigmoid()
-
-    def _init_conv_transpose_layers(self) -> nn.Sequential:
-        """Loop through the conv layers in reverse order and mirror encoder shapes."""
-        conv_transpose_layers = nn.Sequential()
-        current_hw = (self.encoder_output_shapes[-1][1], self.encoder_output_shapes[-1][2])
-
-        for i in reversed(range(1, self._num_conv_layers)):
-            target_hw = (self.encoder_output_shapes[i - 1][1], self.encoder_output_shapes[i - 1][2])
-            output_padding = self._calculate_output_padding(
-                current_hw,
-                target_hw,
-                self.conv_kernel_size[i],
-                self.conv_strides[i],
-                self.padding,
-            )
-            conv_transpose_layers.append(
-                nn.ConvTranspose2d(
-                    in_channels=self.conv_filters_number[i],  # ?
-                    out_channels=self.conv_filters_number[i - 1],  # ?
-                    kernel_size=self.conv_kernel_size[i],
-                    stride=self.conv_strides[i],
-                    padding=self.padding,
-                    output_padding=output_padding,
-                )
-                # output padding is used to ensure the output shape matches the input shape
-                # IDK how to calculate the exact value, 1 just worked for stride equal to 1 and 2
-            )
-
-            conv_transpose_layers.append(nn.ReLU())
-            conv_transpose_layers.append(nn.BatchNorm2d(self.conv_filters_number[i - 1]))
-            current_hw = target_hw
-
-        # Add the last conv transpose layer to get back to the original number of channels
-        final_target_hw = (self.input_shape[1], self.input_shape[2])
-        output_padding = self._calculate_output_padding(
-            current_hw,
-            final_target_hw,
-            self.conv_kernel_size[0],
-            self.conv_strides[0],
-            self.padding,
-        )
-        conv_transpose_layers.append(
-            nn.ConvTranspose2d(
-                in_channels=self.conv_filters_number[0],
-                out_channels=self.num_channels,
-                kernel_size=self.conv_kernel_size[0],
-                stride=self.conv_strides[0],
-                padding=self.padding,
-                output_padding=output_padding,
-            )
-        )
-        return conv_transpose_layers
-
-    @staticmethod
-    def _calculate_output_padding(
-        input_hw: tuple[int, int],
-        target_hw: tuple[int, int],
-        kernel_size: int,
-        stride: int,
-        padding: int,
-    ) -> tuple[int, int]:
-        """Compute output_padding that exactly matches the target spatial size."""
-
-        def dim_padding(input_size: int, target_size: int) -> int:
-            pad = target_size - ((input_size - 1) * stride - 2 * padding + kernel_size)
-            if pad < 0 or pad >= stride:
-                raise ValueError(
-                    f"Invalid output padding computed: pad={pad}, input={input_size}, target={target_size}, "
-                    f"stride={stride}, kernel={kernel_size}, padding={padding}"
-                )
-            return pad
-
-        return dim_padding(input_hw[0], target_hw[0]), dim_padding(input_hw[1], target_hw[1])
-
-    def forward(self, x):
-        x = self.dense_layer(x)
-        x = self.reshape_layer(x)
-        x = self.conv_transpose_layers(x)
-        x = self.sigmoid(x)
-        return x
-
-
-class DecoderUpsample(Decoder):
-    """Another decoder implementation using upsampling + conv layers.
-
-    This should be a bit better as it avoids checkerboard artifacts from transposed convolutions.
-    """
 
     def _init_conv_transpose_layers(self) -> nn.Sequential:
         """Mirror encoder shapes using nearest-neighbor upsample + SAME conv to avoid shrinkage."""
@@ -265,6 +181,34 @@ class DecoderUpsample(Decoder):
         )
         return conv_transpose_layers
 
+    @staticmethod
+    def _calculate_output_padding(
+        input_hw: tuple[int, int],
+        target_hw: tuple[int, int],
+        kernel_size: int,
+        stride: int,
+        padding: int,
+    ) -> tuple[int, int]:
+        """Compute output_padding that exactly matches the target spatial size."""
+
+        def dim_padding(input_size: int, target_size: int) -> int:
+            pad = target_size - ((input_size - 1) * stride - 2 * padding + kernel_size)
+            if pad < 0 or pad >= stride:
+                raise ValueError(
+                    f"Invalid output padding computed: pad={pad}, input={input_size}, target={target_size}, "
+                    f"stride={stride}, kernel={kernel_size}, padding={padding}"
+                )
+            return pad
+
+        return dim_padding(input_hw[0], target_hw[0]), dim_padding(input_hw[1], target_hw[1])
+
+    def forward(self, x):
+        x = self.dense_layer(x)
+        x = self.reshape_layer(x)
+        x = self.conv_transpose_layers(x)
+        x = self.sigmoid(x)
+        return x
+
 
 class VAE(nn.Module):
 
@@ -277,8 +221,7 @@ class VAE(nn.Module):
         latent_space_dim: int,
         padding: int = 1,
         shape_before_bottleneck=None,
-        use_transpose_decoder: bool = False,
-        autoencode: bool = False,
+        autoencode: bool = False,  # simple switch to vanilla AE
     ):
         super().__init__()
         self._mu = None
@@ -301,8 +244,7 @@ class VAE(nn.Module):
             padding=padding,
             output_shape=shape_before_bottleneck,
         )
-        DecoderClass = Decoder if use_transpose_decoder else DecoderUpsample
-        self.decoder = DecoderClass(
+        self.decoder = Decoder(
             latent_space_dim=latent_space_dim,
             shape_before_bottleneck=self.encoder.shape_before_bottleneck,
             linear_layer_size=self.encoder.linear_layer_size,
